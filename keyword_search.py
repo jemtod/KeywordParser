@@ -31,6 +31,7 @@ MAX_THREADS = 10
 REQUEST_RETRIES = 3
 RETRY_BACKOFF = 1.0
 USER_AGENT = "KeywordDomainScanner/2.0 (public research)"
+ENGINES = ("bing", "duckduckgo")
 
 SEARCH_REGIONS = {
     "ID": ("id-ID", "id"), "US": ("en-US", "us"),
@@ -83,6 +84,37 @@ DDG_HOSTS = {"duckduckgo.com", "www.duckduckgo.com", "html.duckduckgo.com"}
 SEARCH_HOSTS = BING_HOSTS | DDG_HOSTS
 
 
+_ERROR_TRANSLATIONS = {
+    "Search stopped before all requests completed": "Pencarian dihentikan sebelum semua request selesai",
+    "Search response exceeds 4 MiB": "Respons pencarian melebihi 4 MiB",
+    "Search engine requires human verification": "Mesin pencari meminta verifikasi manusia",
+    "No IPv4 records": "Tidak ada record IPv4",
+    "No A/AAAA records": "Tidak ada record A/AAAA",
+    "delay must be finite and >= 0": "delay harus finite dan >= 0",
+    "request_budget must be a positive integer": "request_budget harus berupa bilangan bulat positif",
+    "max_duration must be finite and positive": "max_duration harus finite dan positif",
+    "engines must contain bing and/or duckduckgo": "engines harus berisi bing dan/atau duckduckgo",
+}
+
+
+def localize_error(message: str, lang: str) -> str:
+    """Translate app messages for display while retaining original system details."""
+    if lang != "id":
+        return message
+    if message in _ERROR_TRANSLATIONS:
+        return _ERROR_TRANSLATIONS[message]
+    timeout = re.fullmatch(r"DNS timed out after (.+) seconds", message)
+    if timeout:
+        return f"DNS timeout setelah {timeout.group(1)} detik"
+    for english, indonesian in (
+        ("Could not parse HTML: ", "HTML tidak dapat diparse: "),
+        ("DNS resolution failed: ", "Resolusi DNS gagal: "),
+    ):
+        if message.startswith(english):
+            return indonesian + message[len(english):]
+    return message
+
+
 def duckduckgo_region(region: str) -> str:
     """Translate our country code to kl, explicitly falling back to worldwide."""
     country = region.upper()
@@ -97,6 +129,22 @@ class ResultRecord:
     query: str
     url: str
     found_at: str
+
+
+@dataclass
+class PageResult:
+    """One completed provider/query/page attempt, suitable for a checkpoint."""
+
+    keyword: str
+    region: str
+    engine: str
+    query: str
+    page: int
+    status: str
+    records: list[ResultRecord] = field(default_factory=list)
+    errors: list[dict] = field(default_factory=list)
+    requests: int = 0
+    failed_requests: int = 0
 
 
 @dataclass
@@ -115,12 +163,119 @@ class SearchResult:
         return "success"
 
 
+class ScanController:
+    """Share request and elapsed-time limits across all search workers in a run."""
+
+    def __init__(self, request_budget: int | None = None,
+                 max_duration: float | None = None,
+                 stop_event: threading.Event | None = None) -> None:
+        if request_budget is not None and (type(request_budget) is not int or request_budget < 1):
+            raise ValueError("request_budget must be a positive integer")
+        if max_duration is not None and (not math.isfinite(max_duration) or max_duration <= 0):
+            raise ValueError("max_duration must be finite and positive")
+        self.request_budget = request_budget
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._lock = threading.Lock()
+        self._requests = 0
+        self._reason: str | None = None
+        self._deadline = None if max_duration is None else time.monotonic() + max_duration
+        self._timer: threading.Timer | None = None
+        if max_duration is not None:
+            self._timer = threading.Timer(max_duration, self._expire)
+            self._timer.daemon = True
+            self._timer.start()
+
+    @property
+    def requests(self) -> int:
+        with self._lock:
+            return self._requests
+
+    @property
+    def reason(self) -> str | None:
+        with self._lock:
+            return self._reason
+
+    def _expire(self) -> None:
+        with self._lock:
+            if not self.stop_event.is_set():
+                self._reason = "max_duration"
+                self.stop_event.set()
+
+    def remaining_seconds(self) -> float | None:
+        if self._deadline is None:
+            return None
+        return max(0.0, self._deadline - time.monotonic())
+
+    def check(self) -> bool:
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self._expire()
+        return not self.stop_event.is_set()
+
+    def _request_available_locked(self) -> bool:
+        if self.stop_event.is_set():
+            return False
+        if self._deadline is not None and time.monotonic() >= self._deadline:
+            self._reason = "max_duration"
+            self.stop_event.set()
+            return False
+        if self.request_budget is not None and self._requests >= self.request_budget:
+            self._reason = "request_budget"
+            self.stop_event.set()
+            return False
+        return True
+
+    def request_available(self) -> bool:
+        """Check pending work before waiting for a provider's rate-limit slot."""
+        with self._lock:
+            return self._request_available_locked()
+
+    def acquire_request(self) -> bool:
+        """Count only an actual attempt, never a skipped page or throttling wait."""
+        with self._lock:
+            if not self._request_available_locked():
+                return False
+            self._requests += 1
+            return True
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def __enter__(self) -> ScanController:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+class _RequestSignal:
+    """An Event interface that checks a waiting request's budget without using it."""
+
+    def __init__(self, controller: ScanController, external: threading.Event | None) -> None:
+        self.controller = controller
+        self.external = external
+
+    def is_set(self) -> bool:
+        if self.external is not None and self.external.is_set():
+            self.controller.stop_event.set()
+        return not self.controller.request_available()
+
+    def wait(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self.controller.stop_event.wait(min(remaining, 0.05))
+        return True
+
+
 class RateLimiter:
     """Reserve request starts across all workers, independently per provider."""
 
     def __init__(self, delay: float) -> None:
         if not math.isfinite(delay) or delay < 0:
-            raise ValueError("delay harus finite dan >= 0")
+            raise ValueError("delay must be finite and >= 0")
         self.delay = delay
         self._lock = threading.Lock()
         self._next: dict[str, float] = {}
@@ -228,12 +383,23 @@ def unwrap_result_url(value: str, base_url: str | None = None) -> str | None:
         return None
 
 
-def domain_from_url(url: str) -> str:
+def hostname_from_url(url: str) -> str:
+    """Return the DNS hostname, retaining www and normalizing international names."""
     try:
-        hostname = (urlparse(url).hostname or "").lower()
-        return hostname[4:] if hostname.startswith("www.") else hostname
-    except ValueError:
+        hostname = (urlparse(url).hostname or "").lower().rstrip(".")
+        if not hostname or any(char.isspace() or ord(char) < 32 for char in hostname):
+            return ""
+        try:
+            return str(ipaddress.ip_address(hostname))
+        except ValueError:
+            return hostname.encode("idna").decode("ascii")
+    except (ValueError, UnicodeError):
         return ""
+
+
+def domain_from_url(url: str) -> str:
+    hostname = hostname_from_url(url)
+    return hostname[4:] if hostname.startswith("www.") else hostname
 
 
 def search_queries(keyword: str) -> list[str]:
@@ -284,22 +450,45 @@ def search_keyword(
     limiter: RateLimiter | None = None,
     stop_event: threading.Event | None = None,
     url_filter: Callable[[str], bool] | None = None,
+    engines: tuple[str, ...] | list[str] = ENGINES,
+    completed_pages: set[tuple[str, str, int]] | None = None,
+    on_page: Callable[[PageResult], None] | None = None,
+    controller: ScanController | None = None,
 ) -> SearchResult:
-    """Collect limited unique URLs while preserving every selected provenance."""
+    """Collect URLs and optionally checkpoint each provider/query/page independently.
+
+    Page callbacks include all matching records. Their consumer applies the stable
+    per-job cap as records are committed; aggregate-only callers retain selection
+    across offsets. A page is skipped only when its key is in completed_pages.
+    """
+    if isinstance(engines, str) or not engines or any(engine not in ENGINES for engine in engines):
+        raise ValueError("engines must contain bing and/or duckduckgo")
+    engines = tuple(dict.fromkeys(engines))
+    completed_pages = completed_pages or set()
     result = SearchResult()
     limiter = limiter if limiter is not None else RateLimiter(delay)
     page_count = (max_results + 9) // 10 + extra_pages
     page_urls: list[deque[str]] = []
     candidates: dict[tuple[str, str, str], ResultRecord] = {}
+    signal = _RequestSignal(controller, stop_event) if controller is not None else stop_event
+
+    def cancelled() -> bool:
+        return bool((stop_event is not None and stop_event.is_set())
+                    or (controller is not None and not controller.check()))
+
+    def cancellation_error(engine: str = "scan", query: str = "", page: int | None = None) -> dict:
+        reason = controller.reason if controller is not None else None
+        return {
+            "keyword": keyword, "region": region, "engine": engine,
+            "query": query, "page": page,
+            "message": "Search stopped before all requests completed",
+            "type": reason or "cancelled",
+        }
 
     def finish(interrupted: bool = False) -> SearchResult:
         if interrupted:
             result.interrupted = True
-            result.errors.append({
-                "keyword": keyword, "region": region, "engine": "scan",
-                "message": "Pencarian dihentikan sebelum semua request selesai",
-                "type": "cancelled",
-            })
+            result.errors.append(cancellation_error())
         # Select across offsets, instead of letting the first page fill the cap.
         remaining = deque(deque(urls) for urls in page_urls if urls)
         selected: set[str] = set()
@@ -328,30 +517,45 @@ def search_keyword(
                 })),
             )
             for engine, endpoint in endpoints:
+                if engine not in engines or (engine, query, page + 1) in completed_pages:
+                    continue
+                checkpoint = PageResult(keyword, region, engine, query, page + 1, "failed")
                 body = None
                 failure = ""
                 http_status = None
-                attempts = 0
                 for attempt in range(REQUEST_RETRIES):
-                    if not limiter.acquire(engine, stop_event):
+                    if (cancelled() or not limiter.acquire(engine, signal) or cancelled()
+                            or (controller is not None and not controller.acquire_request())):
+                        if checkpoint.requests:
+                            checkpoint.status = "interrupted"
+                            checkpoint.errors.append(cancellation_error(engine, query, page + 1))
+                            if on_page is not None:
+                                on_page(checkpoint)
                         return finish(interrupted=True)
-                    attempts += 1
+                    checkpoint.requests += 1
                     result.requests += 1
                     try:
                         request = Request(endpoint, headers={"User-Agent": USER_AGENT})
-                        with urlopen(request, timeout=timeout) as response:
+                        request_timeout = timeout
+                        if controller is not None:
+                            remaining = controller.remaining_seconds()
+                            if remaining is not None:
+                                request_timeout = min(timeout, max(remaining, 0.001))
+                        with urlopen(request, timeout=request_timeout) as response:
                             content = response.read(4 * 1024 * 1024 + 1)
                             if len(content) > 4 * 1024 * 1024:
-                                raise OSError("Respons pencarian melebihi 4 MiB")
+                                raise OSError("Search response exceeds 4 MiB")
                             content = content.decode("utf-8", errors="replace")
                             if _is_challenge(content):
                                 result.failed_requests += 1
-                                failure = "Mesin pencari meminta verifikasi manusia"
+                                checkpoint.failed_requests += 1
+                                failure = "Search engine requires human verification"
                                 break
                             body = content
                             break
                     except HTTPError as error:
                         result.failed_requests += 1
+                        checkpoint.failed_requests += 1
                         http_status = error.code
                         failure = f"HTTP {error.code}"
                         retry_wait = max(
@@ -364,31 +568,42 @@ def search_keyword(
                             break
                     except OSError as error:
                         result.failed_requests += 1
+                        checkpoint.failed_requests += 1
                         failure = str(error)
                         limiter.defer(engine, RETRY_BACKOFF * (2 ** attempt))
                 if body is None:
                     error = {
                         "keyword": keyword, "region": region, "engine": engine,
                         "query": query, "page": page + 1, "message": failure,
-                        "attempts": attempts,
+                        "attempts": checkpoint.requests,
                     }
                     if http_status is not None:
                         error["status_code"] = http_status
                     result.errors.append(error)
+                    checkpoint.errors.append(error)
+                    if on_page is not None:
+                        on_page(checkpoint)
                     continue
                 parser = LinkParser()
                 try:
                     parser.feed(body)
                 except (ValueError, AssertionError) as error:
                     result.failed_requests += 1
-                    result.errors.append({
+                    checkpoint.failed_requests += 1
+                    error_record = {
                         "keyword": keyword, "region": region, "engine": engine,
                         "query": query, "page": page + 1,
-                        "message": f"HTML tidak dapat diparse: {error}",
-                    })
+                        "message": f"Could not parse HTML: {error}",
+                    }
+                    result.errors.append(error_record)
+                    checkpoint.errors.append(error_record)
+                    if on_page is not None:
+                        on_page(checkpoint)
                     continue
                 result.successful_requests += 1
+                checkpoint.status = "success"
                 found_at = datetime.now(timezone.utc).isoformat()
+                page_seen: set[str] = set()
                 for link in parser.result_links:
                     url = unwrap_result_url(link, endpoint)
                     if not url or urlparse(url).hostname in SEARCH_HOSTS:
@@ -400,23 +615,31 @@ def search_keyword(
                         candidates[key] = ResultRecord(
                             keyword, region, engine, query, url, found_at
                         )
+                    if url not in page_seen:
+                        page_seen.add(url)
+                        checkpoint.records.append(ResultRecord(
+                            keyword, region, engine, query, url, found_at
+                        ))
                     if url not in offset_seen:
                         offset_seen.add(url)
                         offset_urls.append(url)
+                if on_page is not None:
+                    on_page(checkpoint)
     return finish()
 
 
 _DNS_PROGRAM = """
 import json, socket, sys
 try:
-    addresses = sorted({r[4][0] for r in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET)})
+    family = socket.AF_UNSPEC if sys.argv[1] == 'dual' else socket.AF_INET
+    addresses = sorted({r[4][0] for r in socket.getaddrinfo(sys.argv[2], None, family)})
     print(json.dumps({'addresses': addresses}))
 except OSError as error:
     print(json.dumps({'error': str(error)}))
 """
 
 
-def resolve_domain(domain: str, timeout: int) -> tuple[list[str], str | None]:
+def resolve_domain(domain: str, timeout: int, ipv6: bool = False) -> tuple[list[str], str | None]:
     """Bound native getaddrinfo with a killable child process, never global state."""
     try:
         return [str(ipaddress.ip_address(domain))], None
@@ -424,22 +647,23 @@ def resolve_domain(domain: str, timeout: int) -> tuple[list[str], str | None]:
         pass
     try:
         completed = subprocess.run(
-            [sys.executable, "-I", "-c", _DNS_PROGRAM, domain],
+            [sys.executable, "-I", "-c", _DNS_PROGRAM, "dual" if ipv6 else "ipv4", domain],
             capture_output=True, text=True, timeout=timeout, check=True,
         )
         payload = json.loads(completed.stdout)
         if payload.get("error"):
             return [], str(payload["error"])
         addresses = sorted(
-            {str(ipaddress.IPv4Address(value)) for value in payload["addresses"]},
-            key=ipaddress.IPv4Address,
+            {str(ipaddress.ip_address(value)) for value in payload["addresses"]
+             if ipv6 or ipaddress.ip_address(value).version == 4},
+            key=lambda value: (ipaddress.ip_address(value).version, int(ipaddress.ip_address(value))),
         )
-        return addresses, None if addresses else "Tidak ada record IPv4"
+        return addresses, None if addresses else ("No A/AAAA records" if ipv6 else "No IPv4 records")
     except subprocess.TimeoutExpired:
-        return [], f"DNS timeout setelah {timeout} detik"
+        return [], f"DNS timed out after {timeout} seconds"
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        return [], f"Resolusi DNS gagal: {error}"
+        return [], f"DNS resolution failed: {error}"
 
 
-def resolve_domain_ips(domain: str, timeout: int) -> list[str]:
-    return resolve_domain(domain, timeout)[0]
+def resolve_domain_ips(domain: str, timeout: int, ipv6: bool = False) -> list[str]:
+    return resolve_domain(domain, timeout, ipv6)[0]

@@ -4,17 +4,18 @@ Search Bing and DuckDuckGo for public URLs, collect their domains and IP address
 
 Python 3.10+ · Standard library only · [MIT license](LICENSE)
 
-- Search keywords across regional preferences with shared request throttling and retries.
+- Choose Bing, DuckDuckGo, or both, with regional preferences, shared throttling, and retries.
 - Include or exclude domains and filter document extensions before applying result limits.
-- Resume saved sessions without repeating successful search jobs.
-- Export unique URL/domain/IP lists and CSV/JSONL records with search provenance.
+- Resume saved sessions without repeating successful search pages.
+- Limit HTTP attempts or run time, then continue from the saved checkpoint.
+- Resolve original hostnames with IPv4 and optional IPv6, and export search provenance.
 - Compare sessions to find new domains, returning domains, and changes in their IP addresses.
 
 [Quick start](#quick-start) · [Usage](#usage) · [Sessions and resume](#sessions-and-resume) · [Output](#output) · [CLI reference](#cli-reference) · [Testing](#testing)
 
 ![Offline verification: regression tests, CLI integration tests, and dry-run](assets/testing.png)
 
-*Captured from actual offline verification. The tests use mocked HTTP and DNS responses; the image shows test results rather than live search coverage. [Read the captured output](assets/verification.log).*
+*Captured from offline verification of the previous revision. The tests use mocked HTTP and DNS responses; this image is not evidence of live search coverage or the current test count. [Read the captured output](assets/verification.log).*
 
 ## Quick start
 
@@ -30,9 +31,19 @@ python3 dork.py "public archive" --regions ID \
 
 Remove `--dry-run` to run the search. The preview makes no network requests and creates no output files. A real scan needs an internet connection; no `pip install` step is required.
 
-On Windows, use `python` if your installation does not provide `python3`. The CLI currently displays its prompts and progress messages in Indonesian.
+On Windows, use `python` if your installation does not provide `python3`. New sessions use English prompts, help, and progress messages. Add `--lang id` for Indonesian; `--lang en` explicitly selects English.
 
 ## Usage
+
+### Choose a search engine
+
+Both engines are enabled by default. Select one when you need to limit the scope or a provider is unavailable on your network:
+
+```bash
+python3 dork.py "public archive" --regions ID --engines bing
+```
+
+Use `--engines bing,duckduckgo` to explicitly select both. Commas and spaces are accepted as separators. Only selected engines contribute requests and checkpoints.
 
 ### Keywords and files
 
@@ -102,7 +113,7 @@ python3 dork.py --file keyword.txt --regions ID US \
   --output scan_results --dry-run
 ```
 
-One job is one keyword/region pair. Each query variation is sent to both search engines, with this many pages per engine:
+One job is one keyword/region pair. Each query variation is sent to the selected search engines, with this many pages per engine:
 
 ```text
 pages = ceil(max_results / 10) + extra_pages
@@ -110,7 +121,18 @@ pages = ceil(max_results / 10) + extra_pages
 
 Plain phrases also get a quoted query variation. Queries with existing quotes, parentheses, colon operators such as `site:`, or uppercase `AND`/`OR`/`NOT` keep their original form. Dry-run estimates count the variations that will actually run and show an upper bound of three attempts per planned request.
 
-`--max-results` caps unique URLs saved per job after filtering. All planned pages are still checked, including extra pages, even after the limit is reached. Resuming preserves previously selected URLs and keeps the same limit.
+Set a request budget, a duration limit, or both:
+
+```bash
+python3 dork.py --file keyword.txt --regions ID --engines bing \
+  --request-budget 100 --max-duration 300
+```
+
+`--request-budget` counts actual HTTP attempts, including retries, across all workers. Cached successful pages and DNS lookups do not consume it. `--max-duration` sets a limit in seconds. When either limit stops the scan, the script saves its checkpoint and returns exit code `3`. Requests or DNS lookups already in progress may finish within their timeout; the duration limit is not a hard process-kill deadline.
+
+Both limits apply to the current invocation. A resume starts a fresh budget and duration window, so a small budget can process a large session in several runs. Dry-run previews work without consuming either limit.
+
+`--max-results` caps unique URLs saved per job after filtering. The CLI keeps the first matching unique URLs observed for that job. All planned pages are still checked, including extra pages, even after the limit is reached. Resuming preserves previously selected URLs and keeps the same limit.
 
 `--workers` limits parallel search jobs, including on large scans. Each job sends its requests sequentially. `--delay` is the minimum gap between request starts to the same search engine, shared by all workers and retries. Temporary errors use backoff, and `Retry-After` pauses the affected engine.
 
@@ -126,7 +148,7 @@ Press `Ctrl+C` to stop scheduling new work and save completed results. Replace `
 python3 dork.py --resume scan_results/SESSION_NAME
 ```
 
-Resume loads the saved keyword, region, filter, and request settings. Successful jobs are skipped; failed or partially successful jobs run again. Failed or unfinished DNS lookups are also retried. Existing results remain in the session without duplicating identical provenance records.
+Resume loads the saved keyword, region, engine, filter, and request settings. Checkpoints identify each engine/query/page combination. Successful pages are skipped, including those belonging to a partially successful job; only missing or failed pages are requested again. Failed or unfinished DNS lookups are also retried. Existing results remain in the session without duplicating identical provenance records.
 
 To inspect the remaining work without changing the session:
 
@@ -134,7 +156,16 @@ To inspect the remaining work without changing the session:
 python3 dork.py --resume scan_results/SESSION_NAME --dry-run
 ```
 
-Scan settings cannot be overridden with `--resume`. Start a new session for different keywords, filters, workers, or result limits. `--dry-run` and `--compare` are allowed with resume. The SQLite checkpoint lets the script rebuild exports after an interrupted write.
+To continue with different runtime limits or language:
+
+```bash
+python3 dork.py --resume scan_results/SESSION_NAME \
+  --request-budget 50 --max-duration 120 --lang en
+```
+
+`--lang`, `--request-budget`, and `--max-duration` may be overridden for a resume invocation. `--dry-run` and `--compare` are also allowed. Start a new session for different keywords, regions, engines, DNS mode, filters, workers, or result limits. The SQLite checkpoint lets the script rebuild exports after an interrupted write.
+
+Sessions written by the previous version are upgraded when resumed. Their successful jobs remain complete; partially successful legacy jobs have no page checkpoints, so their pages run again. The upgrade preserves existing results and corrects DNS associations where the old version resolved a normalized domain instead of the original hostname. Dry-run can inspect these sessions without modifying them. Legacy sessions retain Indonesian as their saved language unless `--lang en` is supplied.
 
 ## Compare scans
 
@@ -165,24 +196,34 @@ Each session contains these files:
 | --- | --- |
 | `urls.txt` | Unique URLs |
 | `domains.txt` | Unique domains; a leading `www.` is removed |
-| `ips.txt` | Unique IP addresses; hostname resolution uses IPv4 |
-| `domain_ip.txt` | Mappings in `domain -> IP` format |
+| `hostnames.txt` | Unique original hostnames, including `www.` |
+| `ips.txt` | Unique IP addresses; hostname lookups use IPv4, or IPv4/IPv6 with `--ipv6` |
+| `hostname_ip.txt` | Exact `hostname -> IP` mappings |
+| `domain_ip.txt` | Normalized `domain -> IP` mappings, combining addresses from its hostnames |
 | `results.csv` | Search records for spreadsheets |
 | `results.jsonl` | One search record per JSON line |
 | `errors.json` | Search, job, and DNS failure details |
 | `summary.json` | Session status, counts, pending work, and duration |
 | `config.json` | Saved scan configuration |
-| `scan.sqlite3` | Durable job, result, and DNS checkpoint |
+| `scan.sqlite3` | Durable job, engine/query/page, result, and DNS checkpoint |
 
-The script writes URLs and domains as search jobs finish, before waiting for DNS. CSV and JSONL snapshots are exported from the checkpoint, including after a controlled stop.
+The script saves page checkpoints and discovered URLs before waiting for DNS. CSV and JSONL snapshots are exported from the checkpoint, including after a controlled stop.
 
 Both structured formats contain:
 
 ```text
-keyword, region, engine, query, url, domain, ips, found_at
+keyword, region, engine, query, url, domain, hostname, ips, found_at
 ```
 
 `found_at` uses UTC. The CSV `ips` field uses semicolons; JSONL stores an array. A URL may have multiple records when different keywords, regions, engines, or query variations find it. The text lists remain unique.
+
+DNS uses the original `hostname`, not the normalized `domain`. For `https://www.example.com/report.pdf`, the hostname is `www.example.com` and the normalized domain is `example.com`. IPs in that structured record belong to `www.example.com`; the apex domain may resolve differently. Domain normalization removes only the leading `www.`, without reducing other subdomains to a registrable domain.
+
+To request IPv6 addresses alongside IPv4:
+
+```bash
+python3 dork.py "public archive" --regions ID --ipv6
+```
 
 IP lists can be empty when resolution fails or is disabled. To collect URLs and domains without DNS:
 
@@ -203,15 +244,20 @@ Run `python3 dork.py --help` for built-in help.
 | `-f`, `--file PATH` | None | Load keywords from a text file; can combine with direct keywords |
 | `-o`, `--output PATH` | `scan_results` beside the script | Parent directory for new session folders |
 | `--regions REGION ...` | Interactive selection | Region codes, or `ALL` |
+| `--engines LIST` | `bing,duckduckgo` | Search engines separated by commas or spaces |
+| `--lang en\|id` | `en` for new sessions | Language for CLI help, prompts, and progress |
 | `--max-results N` | `100` | Maximum unique URLs per keyword/region after filtering |
 | `--extra-pages N` | `10` | Extra pages per query variation and engine |
-| `--timeout SECONDS` | `15` | Request and per-domain DNS timeout |
+| `--timeout SECONDS` | `15` | Request and per-hostname DNS timeout |
 | `--delay SECONDS` | `0.2` | Shared minimum request gap per engine |
 | `--workers N` | `10` | Maximum parallel search jobs |
+| `--request-budget N` | Unlimited | Maximum HTTP attempts per invocation, including retries |
+| `--max-duration SECONDS` | Unlimited | Stop scheduling when the invocation duration limit is reached |
 | `--include-domain HOST` | All domains | Include a hostname and its subdomains; repeatable |
 | `--exclude-domain HOST` | None | Exclude a hostname and its subdomains; repeatable |
 | `--extensions LIST` | All extensions | URL path extensions separated by commas; repeatable |
 | `--no-dns` | DNS enabled | Skip DNS resolution |
+| `--ipv6` | Off | Resolve IPv6 addresses alongside IPv4 for original hostnames |
 | `--dry-run` | Off | Show planned work without requests or file changes |
 | `--resume SESSION_DIR` | None | Resume using the session's saved settings |
 | `--compare PREVIOUS_DIR` | None | Compare with an earlier session or legacy output folder |
@@ -225,6 +271,7 @@ Run `python3 dork.py --help` for built-in help.
 | `0` | All search jobs succeeded, with no DNS failures; valid empty results also count as success |
 | `1` | Search, DNS, or storage failures occurred |
 | `2` | Invalid arguments or session configuration |
+| `3` | Paused by a request or duration limit; continue with `--resume` |
 | `130` | Interrupted with `Ctrl+C`; saved work can be resumed |
 
 An attempt that fails but succeeds on retry can still produce a successful job. Failure counters retain those attempts. Check `summary.json` and `errors.json` to distinguish valid empty results from failed searches.
@@ -237,7 +284,9 @@ Run the offline regression suite:
 python3 -m unittest discover -s tests -v
 ```
 
-The suite covers URL parsing, regional parameters, shared request spacing, retries, filtering, DNS timeouts, session recovery, exports, comparisons, and the complete CLI flow. It uses mocked HTTP and DNS responses, so it needs no search-engine connection.
+The suite covers URL parsing, engine selection, regional parameters, shared request spacing, retries, filtering, budgets, DNS timeouts, page checkpoint recovery, exports, comparisons, and the complete CLI flow. It uses mocked HTTP and DNS responses, so it needs no search-engine connection.
+
+The [test workflow](.github/workflows/tests.yml) runs on pushes and pull requests, using Python 3.10, 3.12, and 3.14 on Linux and Windows. It also checks the CLI help and a small dry-run. These are offline checks; a passing workflow does not establish live provider availability.
 
 Live results depend on the engines' HTML, rate limits, and availability. Some domains have no IPv4 record or cannot be resolved. Use the tool for authorized research and asset inventory, and respect the search engines' terms and request limits.
 

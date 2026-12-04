@@ -2,26 +2,27 @@ KeywordParser | offline verification
 Automated tests use mocked HTTP and DNS.
 
 $ python3 -B -m unittest discover -s tests
-.........................................................
+.............................................................................................
 ----------------------------------------------------------------------
-Ran 57 tests in 0.369s
+Ran 93 tests in 1.008s
 
 OK
 
 $ python3 -B -m unittest discover -s tests -p test_cli.py
-..............
+.....................
 ----------------------------------------------------------------------
-Ran 14 tests in 0.126s
+Ran 21 tests in 0.521s
 
 OK
 
-$ python3 -B dork.py "archive" --regions ID --max-results 5 \
-    --extra-pages 0 --workers 1 --dry-run
-[*] Dry-run: 1 keyword, 1 region; 1 pekerjaan perlu diproses
-[*] Request terencana: 2; maksimum 6 percobaan termasuk retry
-[*] Worker: 1; jeda bersama per engine: 0.2 detik; DNS: aktif
-[*] Folder induk/sesi: /home/jama/Downloads/KeywordParser/scan_results
-[*] Tidak ada request atau file yang dibuat. Jumlah hasil dan durasi belum dapat dipastikan.
+$ python3 -B dork.py archive --regions ID --engines bing \
+    --max-results 5 --extra-pages 0 --request-budget 10 --lang en --dry-run
+[*] Dry-run: 1 keywords, 1 regions; 1 jobs remaining
+[*] Planned requests: 1; up to 3 attempts including retries
+[*] Workers: 10; shared gap per engine: 0.2s; engines: bing
+[*] Session/root: /home/jama/Downloads/KeywordParser/scan_results
+[*] Per-run limits: HTTP attempts=10; seconds=None
+[*] No requests or file changes. Result counts and duration are unknown.
 
 All commands exited with status 0.
 Live search-provider responses are not part of this verification.

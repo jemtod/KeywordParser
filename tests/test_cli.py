@@ -7,9 +7,12 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlparse
+from urllib.parse import parse_qs
+from urllib.error import HTTPError
 
 import dork
 from keyword_search import ResultRecord, SearchResult
@@ -63,7 +66,7 @@ class CLITests(unittest.TestCase):
         with patch("keyword_search.urlopen") as http, patch("dork.resolve_domain") as dns:
             code, output, _ = self.invoke(self.options("archive", "public archive", "site:example.com archive") + ["--dry-run"])
         self.assertEqual(code, 0)
-        self.assertIn("Request terencana: 8; maksimum 24", output)
+        self.assertIn("Planned requests: 8; up to 24", output)
         self.assertFalse(self.out.exists())
         http.assert_not_called()
         dns.assert_not_called()
@@ -101,8 +104,8 @@ class CLITests(unittest.TestCase):
         keywords.write_text("\n".join(f"word{x}" for x in range(5001)), encoding="utf-8")
         code, output, _ = self.invoke(self.options() + ["--file", str(keywords), "--dry-run"])
         self.assertEqual(code, 0)
-        self.assertIn("5001 pekerjaan", output)
-        self.assertIn("Worker: 1;", output)
+        self.assertIn("5001 jobs", output)
+        self.assertIn("Workers: 1;", output)
         self.assertFalse(self.out.exists())
 
     def test_full_http_pipeline_saves_metadata_and_urls_before_dns(self):
@@ -161,8 +164,8 @@ class CLITests(unittest.TestCase):
         with patch("dork.search_keyword") as search, patch("dork.resolve_domain") as dns:
             code, output, _ = self.invoke(["--resume", str(session), "--dry-run"])
         self.assertEqual(code, 0)
-        self.assertIn("0 pekerjaan", output)
-        self.assertIn("Domain menunggu DNS: 1", output)
+        self.assertIn("0 jobs", output)
+        self.assertIn("Hostnames awaiting DNS: 1", output)
         self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in session.iterdir()})
         search.assert_not_called()
         dns.assert_not_called()
@@ -289,6 +292,140 @@ class CLITests(unittest.TestCase):
             self.assertEqual(store.pending_jobs(), [("one", "ID"), ("two", "ID")])
         with patch("dork.search_keyword", side_effect=lambda keyword, *args, region, **kwargs: result(keyword, region)):
             self.assertEqual(self.invoke(["--resume", str(session)])[0], 0)
+
+    def test_languages_cover_help_progress_validation_and_resume_override(self):
+        for lang, help_text in [("en", "Maximum parallel search jobs"), ("id", "Jumlah pekerjaan pencarian paralel")]:
+            output = io.StringIO()
+            with redirect_stdout(output), self.assertRaises(SystemExit) as exit:
+                dork.main(["--lang", lang, "--help"])
+            self.assertEqual(exit.exception.code, 0)
+            self.assertIn(help_text, output.getvalue())
+        with patch("dork.search_keyword", side_effect=lambda keyword, *args, region, **kwargs: result(keyword, region)):
+            code, output, _ = self.invoke(self.options("archive") + ["--lang", "id", "--no-dns"])
+        self.assertEqual(code, 0)
+        self.assertIn("Progres", output)
+        code, output, _ = self.invoke(["--resume", str(self.session()), "--lang", "en", "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("No requests or file changes", output)
+        self.assertEqual(json.loads((self.session() / "config.json").read_text())["lang"], "id")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as exit:
+            dork.main(["archive", "--regions", "ID", "--request-budget", "0", "--lang", "id"])
+        self.assertEqual(exit.exception.code, 2)
+        self.assertIn("harus lebih dari nol", err.getvalue())
+
+    def test_single_engine_and_ipv6_resolve_actual_www_hostname(self):
+        calls = []
+        def fetch(request, **kwargs):
+            calls.append(request.full_url)
+            return Response('<li class="b_algo"><a href="https://www.example.com/a.pdf">a</a></li>')
+        with patch("keyword_search.urlopen", side_effect=fetch), patch("dork.resolve_domain", return_value=(["192.0.2.1", "2001:db8::1"], None)) as dns:
+            code, _, _ = self.invoke(self.options("archive") + ["--engines", "bing", "--ipv6"])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(urlparse(calls[0]).hostname, "www.bing.com")
+        self.assertEqual(dns.call_args.args[0], "www.example.com")
+        self.assertEqual(dns.call_args.kwargs, {"ipv6": True})
+        session = self.session()
+        row = json.loads((session / "results.jsonl").read_text().splitlines()[0])
+        self.assertEqual((row["hostname"], row["domain"]), ("www.example.com", "example.com"))
+        self.assertEqual(row["ips"], ["192.0.2.1", "2001:db8::1"])
+        self.assertEqual((session / "hostnames.txt").read_text(), "www.example.com\n")
+
+    def test_resume_only_retries_failed_engine_page_and_estimate_is_exact(self):
+        calls = []
+        def fetch(request, **kwargs):
+            parsed = urlparse(request.full_url)
+            params = parse_qs(parsed.query)
+            calls.append((parsed.hostname, params))
+            if parsed.hostname == "html.duckduckgo.com" and params["s"] == ["0"]:
+                raise HTTPError(request.full_url, 403, "blocked", {}, io.BytesIO())
+            return Response('<a class="result__a" href="https://example.com/a.pdf">a</a>')
+        with patch("keyword_search.urlopen", side_effect=fetch):
+            code, _, _ = self.invoke(self.options("archive") + ["--extra-pages", "1", "--no-dns"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 4)
+        session = self.session()
+        code, output, _ = self.invoke(["--resume", str(session), "--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertIn("Planned requests: 1;", output)
+        calls.clear()
+        with patch("keyword_search.urlopen", side_effect=lambda request, **kwargs: calls.append(request.full_url) or Response('<a class="result__a" href="https://example.com/a.pdf">a</a>')):
+            code, _, _ = self.invoke(["--resume", str(session)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(urlparse(calls[0]).hostname, "html.duckduckgo.com")
+        self.assertEqual(parse_qs(urlparse(calls[0]).query)["s"], ["0"])
+        summary = json.loads((session / "summary.json").read_text())
+        self.assertEqual((summary["requests"], summary["remaining_requests"]), (5, 0))
+
+    def test_request_budget_is_global_and_resume_spends_a_fresh_budget(self):
+        calls = []
+        def fetch(request, **kwargs):
+            calls.append(request.full_url)
+            return Response('<a class="result__a" href="https://example.com/a.pdf">a</a>')
+        with patch("keyword_search.urlopen", side_effect=fetch):
+            code, _, _ = self.invoke(self.options("one", "two", "three") + ["--workers", "2", "--request-budget", "3", "--no-dns"])
+        self.assertEqual(code, 3)
+        self.assertEqual(len(calls), 3)
+        session = self.session()
+        summary = json.loads((session / "summary.json").read_text())
+        self.assertEqual((summary["status"], summary["stop_reason"]), ("paused", "request_budget"))
+        self.assertEqual((summary["requests"], summary["remaining_requests"]), (3, 3))
+        with patch("keyword_search.urlopen", side_effect=fetch):
+            code, _, _ = self.invoke(["--resume", str(session)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(json.loads((session / "summary.json").read_text())["requests"], 6)
+
+    def test_time_limit_pauses_and_resume_runtime_override_does_not_change_saved_settings(self):
+        def slow(request, **kwargs):
+            time.sleep(0.08)
+            return Response('<a class="result__a" href="https://example.com/a.pdf">a</a>')
+        with patch("keyword_search.urlopen", side_effect=slow):
+            code, _, _ = self.invoke(self.options("archive") + ["--max-duration", "0.03", "--no-dns"])
+        self.assertEqual(code, 3)
+        session = self.session()
+        self.assertEqual(json.loads((session / "summary.json").read_text())["stop_reason"], "max_duration")
+        with patch("keyword_search.urlopen", return_value=Response("<html></html>")):
+            code, _, _ = self.invoke(["--resume", str(session), "--max-duration", "1", "--request-budget", "10"])
+        self.assertEqual(code, 0)
+        saved = json.loads((session / "config.json").read_text())
+        self.assertEqual(saved["max_duration"], 0.03)
+        self.assertIsNone(saved["request_budget"])
+
+    def test_invalid_engines_and_budget_options_create_no_session(self):
+        for extra in [["--engines", "other"], ["--engines", "bing,"], ["--request-budget", "0"],
+                      ["--max-duration", "0"], ["--max-duration", "nan"], ["--max-duration", "inf"]]:
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+                dork.main(self.options("archive") + extra)
+            self.assertEqual(exit.exception.code, 2)
+        self.assertFalse(self.out.exists())
+
+    def test_queued_dns_does_not_start_after_duration_limit(self):
+        calls = []
+        lock = threading.Lock()
+        def search(keyword, *args, region, **kwargs):
+            return SearchResult(records=[ResultRecord(keyword, region, "bing", keyword,
+                f"https://host{n}.example/a", "2026-01-01T00:00:00+00:00") for n in range(6)],
+                requests=1, successful_requests=1)
+        def dns(hostname, timeout):
+            with lock:
+                calls.append(hostname)
+            time.sleep(0.15)
+            return ["192.0.2.1"], None
+        with patch("dork.search_keyword", side_effect=search), patch("dork.resolve_domain", side_effect=dns):
+            code, _, _ = self.invoke(self.options("archive") + ["--max-results", "6", "--max-duration", "0.06"])
+        self.assertEqual(code, 3)
+        # One search worker gives two DNS workers; queued tasks must remain pending.
+        self.assertLessEqual(len(calls), 2)
+        summary = json.loads((self.session() / "summary.json").read_text())
+        self.assertEqual(summary["dns_pending"], 6 - len(calls))
+        self.assertEqual(summary["dns_failed"], 0)
+        with patch("dork.search_keyword") as search, patch("dork.resolve_domain", return_value=(["192.0.2.1"], None)):
+            code, _, _ = self.invoke(["--resume", str(self.session()), "--max-duration", "1"])
+        self.assertEqual(code, 0)
+        search.assert_not_called()
 
 
 if __name__ == "__main__":

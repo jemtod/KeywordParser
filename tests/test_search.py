@@ -43,11 +43,42 @@ class NoWaitLimiter:
         self.pauses.append((engine, seconds))
 
 
+class ErrorLocalizationTests(unittest.TestCase):
+    def test_app_errors_have_english_defaults_and_indonesian_display(self):
+        messages = {
+            "Search stopped before all requests completed": "Pencarian dihentikan sebelum semua request selesai",
+            "Search response exceeds 4 MiB": "Respons pencarian melebihi 4 MiB",
+            "Search engine requires human verification": "Mesin pencari meminta verifikasi manusia",
+            "No IPv4 records": "Tidak ada record IPv4",
+            "No A/AAAA records": "Tidak ada record A/AAAA",
+            "DNS timed out after 0.25 seconds": "DNS timeout setelah 0.25 detik",
+            "Could not parse HTML: invalid character": "HTML tidak dapat diparse: invalid character",
+            "DNS resolution failed: [Errno 2] system error": "Resolusi DNS gagal: [Errno 2] system error",
+        }
+        for english, indonesian in messages.items():
+            with self.subTest(message=english):
+                self.assertEqual(search.localize_error(english, "en"), english)
+                self.assertEqual(search.localize_error(english, "id"), indonesian)
+
+    def test_system_errors_and_unknown_messages_are_preserved_verbatim(self):
+        for message in ["HTTP 429", "[Errno -2] Name or service not known", "SSL: CERTIFICATE_VERIFY_FAILED", "custom integration error"]:
+            for lang in ("en", "id"):
+                with self.subTest(message=message, lang=lang):
+                    self.assertEqual(search.localize_error(message, lang), message)
+
+
 def result_html(*urls):
     return "".join(f'<a class="result__a" href="{url}">result</a>' for url in urls)
 
 
 class URLTests(unittest.TestCase):
+    def test_hostname_retains_www_and_normalizes_idna_and_trailing_dot(self):
+        self.assertEqual(search.hostname_from_url("https://WWW.Example.COM./a"), "www.example.com")
+        self.assertEqual(search.domain_from_url("https://WWW.Example.COM./a"), "example.com")
+        self.assertEqual(search.hostname_from_url("https://www.bücher.example/a"), "www.xn--bcher-kva.example")
+        self.assertEqual(search.hostname_from_url("https://[2001:db8::1]/a"), "2001:db8::1")
+        self.assertEqual(search.hostname_from_url("https://[broken"), "")
+
     def test_regular_query_parameters_are_never_decoded(self):
         url = "https://example.com/view;version=2?url=https%3A%2F%2Fother.example%2Fa"
         self.assertEqual(search.unwrap_result_url(url), url)
@@ -118,6 +149,123 @@ class SearchTests(unittest.TestCase):
         self.assertEqual({r.engine for r in result.records}, {"bing", "duckduckgo"})
         self.assertEqual({r.region for r in result.records}, {"ID"})
         self.assertTrue(all(r.found_at for r in result.records))
+
+    def test_engine_selection_does_not_request_the_other_provider(self):
+        requests = []
+        def opener(request, **kwargs):
+            requests.append(request.full_url)
+            return Response(result_html("https://www.example.com/"))
+        result = self.run_search(opener, engines=("bing",))
+        self.assertEqual(result.requests, 1)
+        self.assertEqual({record.engine for record in result.records}, {"bing"})
+        self.assertTrue(all(urlparse(url).hostname == "www.bing.com" for url in requests))
+        for invalid in [[], "bing", ["unknown"]]:
+            with self.subTest(engines=invalid), self.assertRaises(ValueError):
+                self.run_search(opener, engines=invalid)
+
+    def test_completed_pages_are_not_requested_or_checkpointed_again(self):
+        requests, pages = [], []
+        def opener(request, **kwargs):
+            requests.append(request.full_url)
+            return Response(result_html("https://example.com/"))
+        outcome = self.run_search(
+            opener, extra_pages=1, completed_pages={
+                ("bing", "archive", 1), ("duckduckgo", "archive", 1),
+                ("bing", "archive", 2),
+            }, on_page=pages.append,
+        )
+        self.assertEqual(outcome.requests, 1)
+        self.assertEqual(outcome.status, "success")
+        self.assertEqual([(page.engine, page.query, page.page, page.status) for page in pages],
+                         [("duckduckgo", "archive", 2, "success")])
+        self.assertEqual(parse_qs(urlparse(requests[0]).query)["s"], ["10"])
+
+    def test_every_successful_page_is_emitted_before_aggregate_finishes(self):
+        pages = []
+        def opener(request, **kwargs):
+            self.assertEqual(len(pages), len(requests))
+            requests.append(request.full_url)
+            return Response(result_html("https://example.com/one", "https://example.com/two"))
+        requests = []
+        outcome = self.run_search(opener, max_results=1, extra_pages=1, on_page=pages.append)
+        self.assertEqual(len(pages), 4)
+        self.assertTrue(all(page.requests == 1 and page.status == "success" for page in pages))
+        # Checkpoint consumers enforce their stable job cap after each page.
+        self.assertTrue(all(len(page.records) == 2 for page in pages))
+        self.assertEqual(len({record.url for record in outcome.records}), 1)
+
+    def test_failed_page_is_reported_separately_from_successful_page(self):
+        pages = []
+        def opener(request, **kwargs):
+            if "bing.com" in request.full_url:
+                raise HTTPError(request.full_url, 503, "Unavailable", Message(), io.BytesIO())
+            return Response(result_html("https://example.com/"))
+        outcome = self.run_search(opener, on_page=pages.append)
+        self.assertEqual(outcome.status, "partial")
+        self.assertEqual([(page.engine, page.status, page.requests, page.failed_requests) for page in pages],
+                         [("bing", "failed", 3, 3), ("duckduckgo", "success", 1, 0)])
+
+    def test_successful_checkpoints_need_no_budget_and_emit_no_empty_updates(self):
+        pages = []
+        with search.ScanController(request_budget=1) as controller:
+            outcome = self.run_search(
+                lambda request, **kwargs: self.fail("completed page was requested"),
+                engines=("bing",), completed_pages={("bing", "archive", 1)},
+                controller=controller, on_page=pages.append,
+            )
+            self.assertEqual(outcome.status, "success")
+            self.assertEqual(controller.requests, 0)
+            self.assertIsNone(controller.reason)
+        self.assertEqual(pages, [])
+
+    def test_request_budget_counts_retries_and_checkpoints_the_interrupted_page(self):
+        pages = []
+        def opener(request, **kwargs):
+            raise HTTPError(request.full_url, 429, "Too Many Requests", Message(), io.BytesIO())
+        with search.ScanController(request_budget=1) as controller:
+            outcome = self.run_search(opener, controller=controller, on_page=pages.append)
+            self.assertEqual(controller.reason, "request_budget")
+            self.assertEqual(controller.requests, 1)
+        self.assertTrue(outcome.interrupted)
+        self.assertEqual(outcome.requests, 1)
+        self.assertEqual([(page.status, page.requests, page.failed_requests) for page in pages],
+                         [("interrupted", 1, 1)])
+        self.assertEqual(pages[0].errors[0]["type"], "request_budget")
+
+    def test_exact_budget_allows_the_last_planned_request_to_succeed(self):
+        with search.ScanController(request_budget=1) as controller:
+            outcome = self.run_search(lambda request, **kwargs: Response("<html>No results</html>"),
+                                      engines=("bing",), controller=controller)
+            self.assertEqual(outcome.status, "success")
+            self.assertEqual(controller.requests, 1)
+            self.assertIsNone(controller.reason)
+
+    def test_exhausted_request_budget_does_not_wait_for_retry_after(self):
+        def opener(request, **kwargs):
+            raise HTTPError(request.full_url, 429, "Too Many Requests",
+                            {"Retry-After": "120"}, io.BytesIO())
+        start = time.monotonic()
+        with search.ScanController(request_budget=1) as controller:
+            outcome = self.run_search(opener, limiter=search.RateLimiter(0), controller=controller)
+            self.assertEqual(controller.reason, "request_budget")
+        self.assertTrue(outcome.interrupted)
+        self.assertEqual(outcome.requests, 1)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_deadline_shortens_request_timeout_and_interrupts_retry_cooldown(self):
+        limiter = search.RateLimiter(0)
+        observed_timeouts = []
+        def opener(request, **kwargs):
+            observed_timeouts.append(kwargs["timeout"])
+            raise HTTPError(request.full_url, 429, "Too Many Requests", Message(), io.BytesIO())
+        start = time.monotonic()
+        with search.ScanController(max_duration=0.06) as controller:
+            outcome = self.run_search(opener, timeout=15, limiter=limiter, controller=controller)
+            self.assertEqual(controller.reason, "max_duration")
+        self.assertTrue(outcome.interrupted)
+        self.assertEqual(outcome.requests, 1)
+        self.assertLess(observed_timeouts[0], 0.1)
+        self.assertLess(time.monotonic() - start, 1)
 
     def test_ddg_region_codes_and_fallbacks_are_explicit(self):
         self.assertEqual(search.duckduckgo_region("UK"), "uk-en")
@@ -254,13 +402,68 @@ class RateLimiterTests(unittest.TestCase):
                 search.RateLimiter(delay)
 
 
+class ScanControllerTests(unittest.TestCase):
+    def test_request_budget_is_atomic_across_workers(self):
+        with search.ScanController(request_budget=7) as controller:
+            with ThreadPoolExecutor(max_workers=8) as workers:
+                granted = list(workers.map(lambda _: controller.acquire_request(), range(40)))
+            self.assertEqual(sum(granted), 7)
+            self.assertEqual(controller.requests, 7)
+            self.assertEqual(controller.reason, "request_budget")
+            self.assertTrue(controller.stop_event.is_set())
+
+    def test_budget_limits_actual_http_attempts_across_search_workers(self):
+        calls = []
+        guard = threading.Lock()
+        def opener(request, **kwargs):
+            with guard:
+                calls.append(request.full_url)
+            return Response(result_html("https://example.com/"))
+        with search.ScanController(request_budget=3) as controller, patch.object(search, "urlopen", side_effect=opener):
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                outcomes = list(workers.map(lambda word: search.search_keyword(
+                    word, 5, 1, extra_pages=0, controller=controller),
+                    ["one", "two", "three", "four"]))
+            self.assertEqual(controller.requests, 3)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(sum(outcome.requests for outcome in outcomes), 3)
+        self.assertTrue(any(outcome.interrupted for outcome in outcomes))
+
+    def test_external_stop_is_not_reported_as_a_budget_limit(self):
+        stop = threading.Event()
+        with search.ScanController(request_budget=1, stop_event=stop) as controller:
+            stop.set()
+            self.assertFalse(controller.check())
+            self.assertFalse(controller.acquire_request())
+            self.assertEqual(controller.requests, 0)
+            self.assertIsNone(controller.reason)
+
+    def test_invalid_limits_are_rejected(self):
+        for budget in [0, -1, 1.5, True]:
+            with self.subTest(budget=budget), self.assertRaises(ValueError):
+                search.ScanController(request_budget=budget)
+        for duration in [0, -1, float("nan"), float("inf")]:
+            with self.subTest(duration=duration), self.assertRaises(ValueError):
+                search.ScanController(max_duration=duration)
+
+
 class DNSTests(unittest.TestCase):
+    def test_dns_can_return_a_and_aaaa_without_resolving_the_apex(self):
+        completed = subprocess.CompletedProcess([], 0, '{"addresses": ["2001:db8::20", "192.0.2.3", "2001:db8::1", "2001:db8::1"]}')
+        with patch.object(search.subprocess, "run", return_value=completed) as run:
+            ips, error = search.resolve_domain("www.example.com", 1, ipv6=True)
+        self.assertEqual(ips, ["192.0.2.3", "2001:db8::1", "2001:db8::20"])
+        self.assertIsNone(error)
+        self.assertEqual(run.call_args.args[0][-2:], ["dual", "www.example.com"])
+        with patch.object(search.subprocess, "run", return_value=completed):
+            self.assertEqual(search.resolve_domain("www.example.com", 1), (["192.0.2.3"], None))
+
     def test_dns_timeout_does_not_change_global_socket_timeout(self):
         before = socket.getdefaulttimeout()
         with patch.object(search.subprocess, "run", side_effect=subprocess.TimeoutExpired("dns", 1)) as run:
             addresses, error = search.resolve_domain("example.com", 1)
         self.assertEqual(addresses, [])
-        self.assertIn("timeout", error)
+        self.assertEqual(error, "DNS timed out after 1 seconds")
         self.assertEqual(socket.getdefaulttimeout(), before)
         self.assertEqual(run.call_args.kwargs["timeout"], 1)
         self.assertEqual(run.call_args.args[0][-1], "example.com")
